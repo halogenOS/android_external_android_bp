@@ -6,10 +6,10 @@ use nom::{
     branch::alt,
     bytes::complete::tag,
     character::complete::char,
-    combinator::{cut, map, opt},
+    combinator::{cut, map, opt, value, verify},
     error::{context, convert_error, VerboseError},
-    multi::{many0, separated_list0},
-    sequence::{delimited, tuple},
+    multi::{many0, separated_list0, separated_list1},
+    sequence::{delimited, preceded, tuple},
 };
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -68,6 +68,117 @@ fn parse_function(input: &str) -> VerboseResult<'_, Function> {
         ),
     )(input)
 }
+/// a pattern that a case of a `select` matches the value of a condition against
+#[derive(Debug, PartialEq, Clone, Eq)]
+pub enum SelectPattern {
+    String(String),
+    Integer(i64),
+    Boolean(bool),
+    /// `default`, which matches every value
+    Default,
+    /// `any`, which matches every value that is set, or `any @ name`, which also binds the value
+    /// to `name` in the value of the case
+    Any {
+        binding: Option<String>,
+    },
+}
+fn parse_select_pattern(input: &str) -> VerboseResult<'_, SelectPattern> {
+    context(
+        "select pattern",
+        ws(alt((
+            map(string_literal, SelectPattern::String),
+            map(parse_int, SelectPattern::Integer),
+            map(
+                preceded(tuple((tag("any"), ws(char('@')))), identifier),
+                |binding| SelectPattern::Any {
+                    binding: Some(binding.to_string()),
+                },
+            ),
+            map_res(identifier, |word| match word {
+                "true" => Ok(SelectPattern::Boolean(true)),
+                "false" => Ok(SelectPattern::Boolean(false)),
+                "default" => Ok(SelectPattern::Default),
+                "any" => Ok(SelectPattern::Any { binding: None }),
+                _ => Err("expected a string, an integer, true, false, default or any"),
+            }),
+        ))),
+    )(input)
+}
+/// a case of a `select`
+#[derive(Debug, PartialEq, Clone, Eq)]
+pub struct SelectCase {
+    /// one pattern for each condition of the `select`
+    pub patterns: Vec<SelectPattern>,
+    /// the value of the property in this case, `None` where the case is `unset`
+    pub value: Option<Value>,
+}
+fn parse_select_case<'a>(
+    conditions: usize,
+) -> impl FnMut(&'a str) -> VerboseResult<'a, SelectCase> {
+    move |input| {
+        let (input, patterns) = if conditions == 1 {
+            map(parse_select_pattern, |pattern| vec![pattern])(input)?
+        } else {
+            verify(
+                delimited(
+                    ws(char('(')),
+                    separated_list1(comma, parse_select_pattern),
+                    end_delimiter!(")"),
+                ),
+                |patterns: &Vec<SelectPattern>| patterns.len() == conditions,
+            )(input)?
+        };
+        let (input, value) = preceded(
+            tuple((space_or_comments, char(':'), space_or_comments)),
+            cut(alt((
+                value(None, verify(identifier, |word: &str| word == "unset")),
+                map(parse_expr, Some),
+            ))),
+        )(input)?;
+        let (input, _) = space_or_comments(input)?;
+        Ok((input, SelectCase { patterns, value }))
+    }
+}
+/// a `select` statement, whose value depends on the configuration of the build
+#[derive(Debug, PartialEq, Clone, Eq)]
+pub struct Select {
+    /// the functions whose values the cases match, such as `soong_config_variable("ns", "var")`
+    pub conditions: Vec<Function>,
+    /// the cases, in order
+    pub cases: Vec<SelectCase>,
+}
+fn parse_select(input: &str) -> VerboseResult<'_, Select> {
+    let (input, _) = tuple((
+        space_or_comments,
+        tag("select"),
+        space_or_comments,
+        char('('),
+        space_or_comments,
+    ))(input)?;
+    let (input, conditions) = context(
+        "select conditions",
+        alt((
+            verify(
+                delimited(
+                    ws(char('(')),
+                    separated_list1(comma, parse_function),
+                    end_delimiter!(")"),
+                ),
+                |conditions: &Vec<Function>| conditions.len() > 1,
+            ),
+            map(parse_function, |condition| vec![condition]),
+        )),
+    )(input)?;
+    let (input, cases) = context(
+        "select",
+        delimited(
+            tuple((comma, context_tag!("{"), space_or_comments)),
+            separated_list0(char(','), parse_select_case(conditions.len())),
+            tuple((end_delimiter!("}"), end_delimiter!(")"))),
+        ),
+    )(input)?;
+    Ok((input, Select { conditions, cases }))
+}
 /// a value in a blueprint file
 #[derive(Debug, PartialEq, Clone, Eq)]
 pub enum Value {
@@ -79,6 +190,7 @@ pub enum Value {
     Ident(String),
     ConcatExpr(Vec<Value>),
     Function(Function),
+    Select(Select),
 }
 // convert value from str
 impl From<&str> for Value {
@@ -91,6 +203,7 @@ fn parse_value(input: &'_ str) -> VerboseResult<'_, Value> {
         "value",
         alt((
             map(parse_array, Value::Array),
+            map(parse_select, Value::Select),
             map(parse_function, Value::Function),
             map(string_literal, Value::String),
             map(parse_bool, Value::Boolean),
@@ -137,10 +250,9 @@ pub(crate) fn parse_expr(input: &str) -> VerboseResult<'_, Value> {
                     1 => Ok(values[0].clone()),
                     _ => {
                         // if there is one ident we cannot concat
-                        if values
-                            .iter()
-                            .any(|v| matches!(v, Value::Ident(_) | Value::Function(_)))
-                        {
+                        if values.iter().any(|v| {
+                            matches!(v, Value::Ident(_) | Value::Function(_) | Value::Select(_))
+                        }) {
                             return Ok(Value::ConcatExpr(values));
                         }
                         match &values[0] {

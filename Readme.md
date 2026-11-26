@@ -40,6 +40,7 @@ a rust crate to parse Android.bp files
     - [x] expressions
     - [x] functions
     - [x] identifiers
+    - [x] selects (`select(soong_config_variable("ns", "var"), { "a": [...], default: [...] })`)
 
 - [x] modules (`module { ... }`)
 
